@@ -37,8 +37,8 @@ package library
 // its stubs are commands (routerCommands) instead.
 //
 // And an agent whose folder can't take the router keeps every link
-// (routerWhy): one given copies (in WSL, or by the user's choice), Claude
-// Desktop (synced by syncDesktopSkills, never here), LiveAgent (which
+// (routerWhy): one given copies, Claude Desktop (synced by
+// syncDesktopSkills), LiveAgent (which
 // uses only the skills picked in its own list), an agent whose folder is
 // ~/.agents/skills itself (read by many agents, each of which would find
 // a second router beside its own), and one whose folder has a
@@ -52,11 +52,13 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	posixpath "path"
 	"path/filepath"
 	"slices"
 	"strings"
 
 	"github.com/tidwall/jsonc"
+	"github.com/yetone/magpie/internal/agent"
 	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/settings"
 )
@@ -108,40 +110,65 @@ func SkillRouterHow(name string, direct bool) (*Result, error) {
 	})
 }
 
-// routerRoot is where magpie writes the router's folders.
-func routerRoot() string { return filepath.Join(settings.Dir(), "skill-router") }
+// routerRoot is where magpie writes the router's folders. WSL links
+// need a destination in the distro, beside its stored skills.
+func routerRoot(t *Target) string {
+	if t != nil && t.Store != "" {
+		return filepath.Join(t.Store, ".skill-router")
+	}
+	return filepath.Join(settings.Dir(), "skill-router")
+}
 
-// routerDir is the folder the router entry in the skills folder dir leads
-// to: one for each folder, since what it lists is that folder's.
-func routerDir(dir string) string {
-	h := sha256.Sum256([]byte(realDir(dir)))
-	return filepath.Join(routerRoot(), hex.EncodeToString(h[:6]))
+// routerDir is the destination of the router entry in t's skills folder.
+func routerDir(t *Target) string {
+	h := sha256.Sum256([]byte(realDir(t.Skills)))
+	return filepath.Join(routerRoot(t), hex.EncodeToString(h[:6]))
 }
 
 // routerOurs is whether the entry at p is magpie's router entry.
-func routerOurs(p string) bool {
+func routerOurs(t *Target, p string) bool {
+	to, ok := routerLinkTarget(t, p)
+	return ok && within(filepath.Clean(to), routerRoot(t))
+}
+
+func routerLinkTarget(t *Target, p string) (string, bool) {
 	to, ok := linkTarget(p)
-	if ok {
-		return within(filepath.Clean(to), routerRoot())
+	if ok && t != nil && t.Store != "" {
+		to, err := agent.WSLOpen(t.Agent, to)
+		return to, err == nil
 	}
-	return false
+	return to, ok
+}
+
+func linkRouter(t *Target, target, p string) error {
+	if t.Store != "" {
+		return agent.WSLSymlink(t.Agent, target, p)
+	}
+	return dirLink(target, p)
 }
 
 // routerWhy is "" for an agent whose skills folder can take the router,
 // or why it keeps each skill's own link.
 func (l *Library) routerWhy(t *Target, cp bool) string {
+	shared := sharedSkillsDir()
+	if t.Store != "" {
+		local := filepath.Join(t.Agent.Home, ".agents", "skills")
+		if dir, err := agent.WSLOpen(t.Agent, local); err == nil {
+			shared = dir
+		}
+	}
 	switch {
-	case cp || t.Store != "" || t.Desktop != nil:
+	case cp || t.Desktop != nil:
 		return routerCopies
 	case t.Agent.ID == "liveagent":
 		return routerLiveAgent
-	case realDir(t.Skills) == realDir(sharedSkillsDir()):
+	case realDir(t.Skills) == realDir(shared):
 		return routerShared
 	case l.skill(RouterSkill) != nil:
 		return routerTaken
 	}
 	p := filepath.Join(t.Skills, RouterSkill)
-	if _, err := os.Lstat(p); err == nil && !routerOurs(p) {
+	if _, err := os.Lstat(p); err == nil && !routerOurs(t, p) {
 		return routerOwn
 	}
 	return ""
@@ -176,7 +203,7 @@ func (l *Library) routedFor(t *Target, sharers []string, cp bool, inShared func(
 		if l.blockedSkills[realDir(q)] {
 			continue
 		}
-		if _, err := os.Lstat(q); err == nil && !ours(q, s.Name) && !routerOurs(q) && realDir(q) != realDir(skillDir(s.Name)) {
+		if _, err := os.Lstat(q); err == nil && !ours(q, s.Name) && !routerOurs(t, q) && realDir(q) != realDir(skillDir(s.Name)) {
 			continue
 		}
 		out[s.Name] = true
@@ -184,47 +211,51 @@ func (l *Library) routedFor(t *Target, sharers []string, cp bool, inShared func(
 	return out
 }
 
-// placeRouter writes the router's folder for t's skills folder with the
-// skills routed, and its entry in the folder; with none routed, the entry
-// magpie made there goes, and its folder.
-func (l *Library) placeRouter(t *Target, routed, slash map[string]bool, a *Applied, res *Result) {
+// putRouter publishes the entry before syncSkills takes away direct links.
+// A failed write leaves the agent's existing skills reachable.
+func (l *Library) putRouter(t *Target, routed map[string]bool, a *Applied, res *Result) map[string]string {
 	id := t.Agent.ID
 	p := filepath.Join(t.Skills, RouterSkill)
-	dir := routerDir(t.Skills)
-	if len(routed) == 0 {
-		if !a.Router {
-			l.routerAllow(t, nil, a, res)
-			l.routerCommands(t, nil, a, res)
-			return
-		}
-		if routerOurs(p) {
-			if err := unlink(p); err != nil {
-				res.fail(id, "skill:"+RouterSkill, err)
-				return
+	dir := routerDir(t)
+	if t.Store != "" {
+		for _, name := range slices.Sorted(maps.Keys(routed)) {
+			if l.blockedSkills[realDir(filepath.Join(t.Store, name))] {
+				return nil
 			}
-			res.changed(id)
+			made, err := l.storeSkill(t, name)
+			if err != nil {
+				res.fail(id, "skill:"+name, err)
+				return nil
+			}
+			if made {
+				res.changed(id)
+			}
 		}
-		os.RemoveAll(dir)
-		a.Router = false
-		l.routerAllow(t, nil, a, res)
-		l.routerCommands(t, nil, a, res)
-		return
 	}
-	changed, at, err := writeRouter(dir, t.Skills, routed)
+	changed, at, err := writeRouter(t, dir, routed)
 	if err != nil {
 		res.fail(id, "skill:"+RouterSkill, err)
-		return
+		return nil
 	}
-	placeStubs(t, slash, at, res)
-	if !routerOurs(p) || realDir(p) != realDir(dir) {
-		unlink(p) // magpie's, to an old folder: routerWhy left a user's alone
+	if to, ok := routerLinkTarget(t, p); !ok || filepath.Clean(to) != filepath.Clean(dir) {
+		if _, err := os.Lstat(p); !errors.Is(err, os.ErrNotExist) {
+			if err == nil && routerOurs(t, p) {
+				err = unlink(p)
+			} else if err == nil {
+				err = fmt.Errorf("%s is in the way of the skill router", p)
+			}
+			if err != nil {
+				res.fail(id, "skill:"+RouterSkill, err)
+				return nil
+			}
+		}
 		if err := os.MkdirAll(t.Skills, 0o755); err != nil {
 			res.fail(id, "skill:"+RouterSkill, err)
-			return
+			return nil
 		}
-		if err := dirLink(dir, p); err != nil {
+		if err := linkRouter(t, dir, p); err != nil {
 			res.fail(id, "skill:"+RouterSkill, err)
-			return
+			return nil
 		}
 		changed = true
 	}
@@ -232,8 +263,53 @@ func (l *Library) placeRouter(t *Target, routed, slash map[string]bool, a *Appli
 	if changed {
 		res.changed(id)
 	}
+	return at
+}
+
+func (l *Library) finishRouter(t *Target, routed, slash map[string]bool, at map[string]string, a *Applied, res *Result) {
+	if len(routed) != 0 {
+		if changed, err := pruneRouterLinks(routerDir(t), routed); err != nil {
+			res.fail(t.Agent.ID, "skill:"+RouterSkill, err)
+		} else if changed {
+			res.changed(t.Agent.ID)
+		}
+	} else if a.Router {
+		p := filepath.Join(t.Skills, RouterSkill)
+		if routerOurs(t, p) {
+			if err := unlink(p); err != nil {
+				res.fail(t.Agent.ID, "skill:"+RouterSkill, err)
+				return
+			}
+			res.changed(t.Agent.ID)
+		} else if t.Store != "" {
+			fi, err := os.Lstat(p)
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				res.fail(t.Agent.ID, "skill:"+RouterSkill, err)
+				return
+			}
+			if err == nil && linkEntry(fi) {
+				if _, ok := routerLinkTarget(t, p); !ok {
+					res.fail(t.Agent.ID, "skill:"+RouterSkill, fmt.Errorf("cannot read the WSL link at %s", p))
+					return
+				}
+			}
+		}
+		dir := routerDir(t)
+		if t.Store != "" {
+			if _, err := pruneRouterLinks(dir, nil); err != nil {
+				res.fail(t.Agent.ID, "skill:"+RouterSkill, err)
+				return
+			}
+		}
+		if err := os.RemoveAll(dir); err != nil {
+			res.fail(t.Agent.ID, "skill:"+RouterSkill, err)
+			return
+		}
+		a.Router = false
+	}
+	placeStubs(t, slash, at, res)
 	l.routerAllow(t, routerRules(t, routed), a, res)
-	l.routerCommands(t, routed, a, res)
+	l.routerCommands(t, at, a, res)
 }
 
 // routerRules are the rules that let Claude Code read a listed skill's
@@ -244,13 +320,21 @@ func (l *Library) placeRouter(t *Target, routed, slash map[string]bool, a *Appli
 // folder; a skill whose folder is elsewhere gets its own. Other agents
 // have no such setting magpie writes: none.
 func routerRules(t *Target, routed map[string]bool) []string {
-	if t.Agent == nil || t.Agent.Plugin != "" || t.Settings == "" {
+	if len(routed) == 0 || t.Agent == nil || t.Agent.Plugin != "" || t.Settings == "" {
 		return nil
 	}
 	if id, _, _ := strings.Cut(t.Agent.ID, "@"); id != "claude" {
 		return nil
 	}
 	rule := func(dir string) string { return "Read(/" + claudePath(dir) + "/**)" }
+	if t.Store != "" {
+		skills, err := agent.WSLNativePath(t.Agent, t.Skills)
+		store, storeErr := agent.WSLNativePath(t.Agent, t.Store)
+		if err != nil || storeErr != nil {
+			return nil
+		}
+		return []string{rule(posixpath.Join(skills, RouterSkill)), rule(store)}
+	}
 	out := []string{rule(filepath.Join(realDir(t.Skills), RouterSkill))}
 	lib := realDir(skillsDir())
 	for _, n := range slices.Sorted(maps.Keys(routed)) {
@@ -341,45 +425,51 @@ func (l *Library) routerAllow(t *Target, want []string, a *Applied, res *Result)
 	res.changed(id)
 }
 
-// writeRouter writes the router's folder dir for the skills folder at
-// skills: a link under .skills to each skill routed, and the SKILL.md
-// that lists them. It reports whether anything there changed.
-func writeRouter(dir, skills string, routed map[string]bool) (bool, map[string]string, error) {
-	names := slices.Sorted(func(yield func(string) bool) {
-		for n := range routed {
-			if !yield(n) {
-				return
-			}
-		}
-	})
+// writeRouter writes the links and SKILL.md in dir, using paths the
+// agent can follow. The returned paths also go in its slash stubs.
+func writeRouter(t *Target, dir string, routed map[string]bool) (bool, map[string]string, error) {
+	names := slices.Sorted(maps.Keys(routed))
 	links := filepath.Join(dir, ".skills")
 	if err := os.MkdirAll(links, 0o755); err != nil {
 		return false, nil, err
 	}
-	changed := false
-	es, _ := os.ReadDir(links)
-	for _, e := range es {
-		if !routed[e.Name()] {
-			if err := os.RemoveAll(filepath.Join(links, e.Name())); err != nil {
-				return false, nil, err
-			}
-			changed = true
+	entryDir := filepath.Join(realDir(t.Skills), RouterSkill, ".skills")
+	join := filepath.Join
+	if t.Store != "" {
+		var err error
+		entryDir, err = agent.WSLNativePath(t.Agent, entryDir)
+		if err != nil {
+			return false, nil, err
 		}
+		join = posixpath.Join
 	}
+	changed := false
 	type entry struct{ name, desc, at string }
 	var list []entry
 	ats := map[string]string{}
 	for _, n := range names {
 		q := filepath.Join(links, n)
-		if to, ok := linkTarget(q); !ok || filepath.Clean(to) != filepath.Clean(skillDir(n)) {
-			os.RemoveAll(q)
-			// no link here (Windows without the right to): the library's
-			// own folder is read instead (routedAt)
-			if dirLink(skillDir(n), q) == nil {
-				changed = true
-			}
+		source := skillDir(n)
+		if t.Store != "" {
+			source = filepath.Join(t.Store, n)
 		}
-		at := filepath.Join(routedAt(dir, skills, n), "SKILL.md")
+		to, ok := routerLinkTarget(t, q)
+		if !ok || filepath.Clean(to) != filepath.Clean(source) {
+			if t.Store == "" {
+				os.RemoveAll(q)
+			}
+			err := linkRouter(t, source, q)
+			if err != nil && t.Store != "" {
+				return false, nil, err
+			}
+			ok = err == nil
+			changed = changed || ok
+		}
+		// On Windows without the right to link, read the library's folder.
+		at := filepath.Join(source, "SKILL.md")
+		if ok {
+			at = join(entryDir, n, "SKILL.md")
+		}
 		m, _ := readMeta(skillDir(n))
 		list = append(list, entry{n, m.Description, at})
 		ats[n] = at
@@ -399,27 +489,28 @@ func writeRouter(dir, skills string, routed map[string]bool) (bool, map[string]s
 		}
 		fmt.Fprintf(&b, "SKILL.md: `%s`\n\n", e.at)
 	}
-	md := filepath.Join(dir, "SKILL.md")
-	if old, err := os.ReadFile(md); err == nil && string(old) == b.String() {
-		return changed, ats, nil
-	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return false, nil, err
-	}
-	tmp := md + ".tmp"
-	if err := os.WriteFile(tmp, []byte(b.String()), 0o644); err != nil {
-		return false, nil, err
-	}
-	return true, ats, os.Rename(tmp, md)
+	wrote, err := writeIfNot(filepath.Join(dir, "SKILL.md"), b.String())
+	return changed || wrote, ats, err
 }
 
-// routedAt is the folder of the routed skill n the router's SKILL.md
-// names: through the agent's own skills folder, where the router's folder
-// dir links to it, else the library's own.
-func routedAt(dir, skills, n string) string {
-	if to, ok := linkTarget(filepath.Join(dir, ".skills", n)); ok && filepath.Clean(to) == filepath.Clean(skillDir(n)) {
-		return filepath.Join(realDir(skills), RouterSkill, ".skills", n)
+// pruneRouterLinks uses unlink so links inside WSL are removed there.
+func pruneRouterLinks(dir string, keep map[string]bool) (bool, error) {
+	links := filepath.Join(dir, ".skills")
+	entries, err := os.ReadDir(links)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, err
 	}
-	return skillDir(n)
+	changed := false
+	for _, e := range entries {
+		if keep[e.Name()] {
+			continue
+		}
+		if err := unlink(filepath.Join(links, e.Name())); err != nil {
+			return false, err
+		}
+		changed = true
+	}
+	return changed, nil
 }
 
 // routerCommands keeps each routed skill a /name of Claude Code's (RoyShen
@@ -435,8 +526,8 @@ func routedAt(dir, skills, n string) string {
 // What magpie wrote is recorded as a command's is (Applied.RouterCommands,
 // syncOwnFiles); a library command or a file of the user's by that name
 // stays, and that skill gets none. Other agents: none.
-func (l *Library) routerCommands(t *Target, routed map[string]bool, a *Applied, res *Result) {
-	if len(routed) == 0 && len(a.RouterCommands) == 0 {
+func (l *Library) routerCommands(t *Target, at map[string]string, a *Applied, res *Result) {
+	if len(at) == 0 && len(a.RouterCommands) == 0 {
 		return
 	}
 	var want []ownFile
@@ -449,8 +540,7 @@ func (l *Library) routerCommands(t *Target, routed map[string]bool, a *Applied, 
 		for _, f := range a.Commands {
 			taken[f.Path] = true
 		}
-		rdir := routerDir(t.Skills)
-		for _, n := range slices.Sorted(maps.Keys(routed)) {
+		for _, n := range slices.Sorted(maps.Keys(at)) {
 			if strings.ContainsAny(n, `:/\`) {
 				continue
 			}
@@ -461,8 +551,7 @@ func (l *Library) routerCommands(t *Target, routed map[string]bool, a *Applied, 
 			if taken[path] {
 				continue
 			}
-			at := routedAt(rdir, t.Skills, n)
-			body := routerCommand(n, at)
+			body := routerCommand(n, at[n])
 			if _, err := os.Lstat(path); err == nil && !had[path] {
 				// the user's own command by that name, unless it is what
 				// magpie would write
@@ -482,7 +571,7 @@ func (l *Library) routerCommands(t *Target, routed map[string]bool, a *Applied, 
 // routerCommandsDir is Claude Code's commands folder, beside the settings
 // routerRules writes; "" for any other agent.
 func routerCommandsDir(t *Target) string {
-	if t.Agent == nil || t.Agent.Plugin != "" || t.Settings == "" || t.Agent.WSL != "" {
+	if t.Agent == nil || t.Agent.Plugin != "" || t.Settings == "" {
 		return ""
 	}
 	if id, _, _ := strings.Cut(t.Agent.ID, "@"); id != "claude" {
@@ -491,8 +580,8 @@ func routerCommandsDir(t *Target) string {
 	return filepath.Join(filepath.Dir(t.Settings), "commands")
 }
 
-// routerCommand is the slash command for the routed skill n, whose folder
-// is at.
+// routerCommand is the slash command for the routed skill n, whose
+// SKILL.md is at.
 func routerCommand(n, at string) []byte {
 	m, _ := readMeta(skillDir(n))
 	kv := [][2]string{}
@@ -500,8 +589,9 @@ func routerCommand(n, at string) []byte {
 		kv = append(kv, [2]string{"description", yamlStr(m.Description)})
 	}
 	kv = append(kv, [2]string{"disable-model-invocation", "true"})
+	dir := strings.TrimSuffix(at, "SKILL.md")
 	body := fmt.Sprintf("Use the user's skill %s: read `%s` and follow it. A file or script it names is in `%s`, beside it.\n\n$ARGUMENTS\n",
-		n, filepath.Join(at, "SKILL.md"), at)
+		n, at, strings.TrimRight(dir, `/\`))
 	return frontmatter(kv, body)
 }
 
@@ -596,11 +686,11 @@ func slashFor(t *Target, all []*Target, sharers []string, routed map[string]bool
 // stubsDir is the folder of the stubs for the skills folder dir, beside
 // the router's own (routerDir), so an agent that looks for skills in
 // every folder under magpie-skills finds none of them there.
-func stubsDir(dir string) string { return routerDir(dir) + "-slash" }
+func stubsDir(t *Target) string { return routerDir(t) + "-slash" }
 
 // stubOf is whether the entry at p is magpie's stub of a skill: a link
 // into the router's folders by another name than the router's.
-func stubOf(p string) bool { return filepath.Base(p) != RouterSkill && routerOurs(p) }
+func stubOf(t *Target, p string) bool { return filepath.Base(p) != RouterSkill && routerOurs(t, p) }
 
 // dropStubs takes out of t's folder each stub of magpie's that isn't to
 // stay (keep), and its folder. It runs before the folder's links are
@@ -609,16 +699,16 @@ func dropStubs(t *Target, keep map[string]bool, res *Result) {
 	es, _ := os.ReadDir(t.Skills)
 	for _, e := range es {
 		p := filepath.Join(t.Skills, e.Name())
-		if keep[e.Name()] || !stubOf(p) {
+		if keep[e.Name()] || !stubOf(t, p) {
 			continue
 		}
 		if err := unlink(p); err != nil {
 			res.fail(t.Agent.ID, "skill:"+e.Name(), err)
-			continue
+			return
 		}
 		res.changed(t.Agent.ID)
 	}
-	sd := stubsDir(t.Skills)
+	sd := stubsDir(t)
 	if len(keep) == 0 {
 		os.RemoveAll(sd)
 		return
@@ -660,6 +750,8 @@ func stubText(n string, m meta, at string) string {
 func writeIfNot(p, s string) (bool, error) {
 	if old, err := os.ReadFile(p); err == nil && string(old) == s {
 		return false, nil
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, err
 	}
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return false, err
@@ -677,7 +769,7 @@ func writeIfNot(p, s string) (bool, error) {
 // routedFor routes no skill with one.
 func placeStubs(t *Target, slash map[string]bool, at map[string]string, res *Result) {
 	id := t.Agent.ID
-	sd := stubsDir(t.Skills)
+	sd := stubsDir(t)
 	for _, n := range slices.Sorted(maps.Keys(slash)) {
 		if at[n] == "" {
 			continue
@@ -695,19 +787,22 @@ func placeStubs(t *Target, slash map[string]bool, at map[string]string, res *Res
 			continue
 		}
 		p := filepath.Join(t.Skills, n)
-		if to, ok := linkTarget(p); ok && filepath.Clean(to) == filepath.Clean(d) {
+		if to, ok := routerLinkTarget(t, p); ok && filepath.Clean(to) == filepath.Clean(d) {
 			if w1 || w2 {
 				res.changed(id)
 			}
 			continue
 		}
 		if _, err := os.Lstat(p); err == nil {
-			if !stubOf(p) {
+			if !stubOf(t, p) {
 				continue
 			}
-			unlink(p) // magpie's, to an old folder
+			if err := unlink(p); err != nil {
+				res.fail(id, "skill:"+n, err)
+				continue
+			}
 		}
-		if err := dirLink(d, p); err != nil {
+		if err := linkRouter(t, d, p); err != nil {
 			res.fail(id, "skill:"+n, err)
 			continue
 		}

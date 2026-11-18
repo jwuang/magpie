@@ -792,12 +792,29 @@ func (l *Library) syncSkills(t *Target, res *Result, all []*Target) {
 	// the skills the router lists here (skill_router.go): no link of
 	// their own
 	routed := l.routedFor(t, sharers, cp, inShared)
+	var at map[string]string
+	if len(routed) != 0 {
+		at = l.putRouter(t, routed, a, res)
+		if at == nil {
+			if a.Router {
+				return
+			}
+			routed = nil
+		}
+	}
 	// and the ones the user types still, each by a stub of its own
 	slash := slashFor(t, all, sharers, routed)
-	dropStubs(t, slash, res)
+	problems := len(res.Problems)
 	if !t.Gone {
-		defer l.placeRouter(t, routed, slash, a, res)
+		defer func() {
+			if t.Store != "" && a.Router && len(routed) == 0 && len(res.Problems) != problems {
+				// Keep the router available until its direct links are back.
+				return
+			}
+			l.finishRouter(t, routed, slash, at, a, res)
+		}()
 	}
+	dropStubs(t, slash, res)
 	var mine []string
 	for _, name := range a.Skills {
 		s := l.skill(name)
@@ -2467,13 +2484,14 @@ func foundSkills(l *Library) []FoundSkill {
 	type place struct {
 		dir, agent string
 		lib        bool
+		target     *Target
 	}
 	places := []place{{dir: skillsDir(), lib: true}, {dir: sharedSkillsDir()}}
 	for _, t := range Targets() {
 		// Claude Desktop's are its own, built in or made there, kept in its
 		// manifest: one brought in would leave it a link it can't read from
 		if t.Skills != "" && t.Desktop == nil {
-			places = append(places, place{dir: t.Skills, agent: t.Agent.ID})
+			places = append(places, place{dir: t.Skills, agent: t.Agent.ID, target: t})
 		}
 	}
 	// a skill in several agents is compared with the first found, which
@@ -2494,7 +2512,7 @@ func foundSkills(l *Library) []FoundSkill {
 			// and the skill router's entry and slash stubs are magpie's own
 			// (skill_router.go)
 			if strings.HasPrefix(name, ".") || ours(p, name) && (f == nil || f.Library == "") || l.skill(name) != nil || !nameRe.MatchString(name) ||
-				routerOurs(p) {
+				routerOurs(pl.target, p) {
 				continue
 			}
 			m, ok := readMeta(p)

@@ -98,7 +98,7 @@ func TestSkillRouter(t *testing.T) {
 	if !ours(filepath.Join(dir, "deploy"), "deploy") {
 		t.Fatal("a skill only for the user to type lost its link")
 	}
-	if !routerOurs(entry) {
+	if !routerOurs(nil, entry) {
 		t.Fatal("no magpie-skills entry of magpie's")
 	}
 	md := read(t, filepath.Join(entry, "SKILL.md"))
@@ -164,7 +164,7 @@ func TestSkillRouter(t *testing.T) {
 	if _, err := os.Lstat(entry); err == nil {
 		t.Fatal("router off, magpie-skills stays")
 	}
-	if _, err := os.Stat(routerDir(dir)); err == nil {
+	if _, err := os.Stat(routerDir(&Target{Skills: dir})); err == nil {
 		t.Fatal("router off, its folder stays")
 	}
 	if a := loaded(t).Applied["claude"]; a == nil || a.Router || len(a.RouterRules) != 0 {
@@ -201,7 +201,7 @@ func TestSkillRouterSlash(t *testing.T) {
 		dir := folders[id]
 		for _, n := range []string{"pdf", "xlsx"} {
 			p := filepath.Join(dir, n)
-			if !stubOf(p) {
+			if !stubOf(nil, p) {
 				t.Fatalf("%s: no stub of %s to type it by", id, n)
 			}
 			md := read(t, filepath.Join(p, "SKILL.md"))
@@ -235,7 +235,7 @@ func TestSkillRouterSlash(t *testing.T) {
 		}
 	}
 	for _, id := range []string{"gemini", "claude"} {
-		if !routerOurs(filepath.Join(folders[id], RouterSkill)) {
+		if !routerOurs(nil, filepath.Join(folders[id], RouterSkill)) {
 			t.Fatalf("%s isn't given the router", id)
 		}
 		for _, n := range []string{"pdf", "xlsx"} {
@@ -261,7 +261,7 @@ func TestSkillRouterSlash(t *testing.T) {
 			t.Fatalf("%s: direct, xlsx has no link", id)
 		}
 	}
-	if _, err := os.Stat(filepath.Join(stubsDir(folders["claude"]), "xlsx")); err == nil {
+	if _, err := os.Stat(filepath.Join(stubsDir(&Target{Skills: folders["claude"]}), "xlsx")); err == nil {
 		t.Fatal("direct, xlsx's stub stays")
 	}
 
@@ -273,7 +273,7 @@ func TestSkillRouterSlash(t *testing.T) {
 				t.Fatalf("%s: router off, no link of %s", id, n)
 			}
 		}
-		if _, err := os.Stat(stubsDir(folders[id])); err == nil {
+		if _, err := os.Stat(stubsDir(&Target{Skills: folders[id]})); err == nil {
 			t.Fatalf("%s: router off, the stubs' folder stays", id)
 		}
 	}
@@ -301,7 +301,7 @@ func TestSkillRouterSlashNotWhereAlmaReads(t *testing.T) {
 	ok(t)(InstallSkills(src, []string{"pdf"}, []string{"codex"}))
 	ok(t)(SetSkillRouter(true))
 	dir := filepath.Join(h, ".codex", "skills")
-	if !routerOurs(filepath.Join(dir, RouterSkill)) {
+	if !routerOurs(nil, filepath.Join(dir, RouterSkill)) {
 		t.Fatal("codex isn't given the router")
 	}
 	if _, err := os.Lstat(filepath.Join(dir, "pdf")); err == nil {
@@ -310,7 +310,7 @@ func TestSkillRouterSlashNotWhereAlmaReads(t *testing.T) {
 	// Alma gone: the stub
 	os.RemoveAll(almaDir)
 	ok(t)(Sync())
-	if !stubOf(filepath.Join(dir, "pdf")) {
+	if !stubOf(nil, filepath.Join(dir, "pdf")) {
 		t.Fatal("no Alma: codex has no stub of pdf")
 	}
 }
@@ -322,7 +322,7 @@ func TestSkillRouterLastSkillUnticked(t *testing.T) {
 	ok(t)(InstallSkills(filepath.Join(h, "src"), []string{"pdf"}, []string{"claude"}))
 	ok(t)(SetSkillRouter(true))
 	entry := filepath.Join(h, ".claude", "skills", RouterSkill)
-	if !routerOurs(entry) {
+	if !routerOurs(nil, entry) {
 		t.Fatal("no entry")
 	}
 	ok(t)(SkillAgents("pdf", []string{}))

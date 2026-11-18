@@ -25,6 +25,12 @@ import (
 // takeEdits takes into the library the newest edit made in an agent's copy
 // of each of its skills, before the sync gives the library's to the agents.
 func (l *Library) takeEdits(targets []*Target, res *Result) {
+	routedDirs := map[*Target]string{}
+	for _, t := range targets {
+		if a := l.Applied[t.Agent.ID]; a != nil && a.Router && t.Store != "" && t.Unreached == nil {
+			routedDirs[t] = filepath.Join(routerDir(t), ".skills")
+		}
+	}
 	failed := func(agent, name, p string, err error) {
 		res.fail(agent, "skill:"+name, err)
 		if l.blockedSkills == nil {
@@ -48,10 +54,17 @@ func (l *Library) takeEdits(targets []*Target, res *Result) {
 				continue
 			}
 			p := filepath.Join(t.Skills, s.Name)
-			// an agent in WSL linked to magpie's copy there: an edit made
-			// through the link is in that copy (wsl_skills.go)
-			if t.Store != "" && ours(p, s.Name) && linked(p) {
-				p = filepath.Join(t.Store, s.Name)
+			// Both the direct link and the router lead to the same WSL copy.
+			if t.Store != "" {
+				store := filepath.Join(t.Store, s.Name)
+				if ours(p, s.Name) && linked(p) {
+					p = store
+				} else if dir := routedDirs[t]; dir != "" {
+					q := filepath.Join(dir, s.Name)
+					if to, ok := routerLinkTarget(t, q); ok && filepath.Clean(to) == filepath.Clean(store) {
+						p = store
+					}
+				}
 			}
 			if !ours(p, s.Name) || linked(p) || seen[realDir(p)] {
 				continue

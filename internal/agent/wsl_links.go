@@ -94,6 +94,18 @@ func WSLSymlink(a *Agent, target, link string) error {
 	return nil
 }
 
+// WSLNativePath is a path magpie opens in a's distro as the agent spells it.
+func WSLNativePath(a *Agent, local string) (string, error) {
+	d, err := agentDistro(a)
+	if err != nil {
+		return "", err
+	}
+	if _, ok := below(local, d.Root); !ok {
+		return "", errors.New(local + " isn't in WSL " + a.WSL)
+	}
+	return d.native(local), nil
+}
+
 // WSLRemoveLink takes the link at local, a path in a running distro as
 // magpie opens it, away from inside the distro; what it leads to stays.
 // Anything there but a link is refused.

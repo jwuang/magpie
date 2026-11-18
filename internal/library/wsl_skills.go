@@ -160,8 +160,20 @@ func (l *Library) sweepWSLStores(targets []*Target, res *Result) {
 				s.keep[sk.Name] = true
 			}
 		}
-		for _, name := range l.applied(t.Agent.ID).Skills {
+		applied := l.applied(t.Agent.ID)
+		for _, name := range applied.Skills {
 			s.keep[name] = true
+		}
+		if applied.Router {
+			// The last applied router can still refer to a skill when a
+			// sync failed to replace or remove it.
+			entries, err := os.ReadDir(filepath.Join(routerDir(t), ".skills"))
+			if err != nil && !os.IsNotExist(err) {
+				s.frozen = true
+			}
+			for _, entry := range entries {
+				s.keep[entry.Name()] = true
+			}
 		}
 	}
 	for _, s := range stores {

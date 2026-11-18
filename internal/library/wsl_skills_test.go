@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -143,6 +144,131 @@ func TestWSLStoreSweepKeepsEdits(t *testing.T) {
 	}
 }
 
+func TestWSLSkillRouter(t *testing.T) {
+	h := wslSandbox(t)
+	src := filepath.Join(home(), "src", "skills")
+	skill(t, filepath.Join(src, "pdf"), "pdf", "Read PDFs")
+	skill(t, filepath.Join(src, "csv"), "csv", "Read CSVs")
+	ok(t)(InstallSkills(src, []string{"pdf"}, []string{wslCodex, wslClaude, wslPi}))
+	ok(t)(InstallSkills(src, []string{"csv"}, []string{wslCodex}))
+	ok(t)(SetSkillHow(wslPi, HowCopy))
+	ok(t)(SetSkillRouter(true))
+
+	codex := filepath.Join(h, ".codex", "skills")
+	claude := filepath.Join(h, ".claude", "skills")
+	store := filepath.Join(h, ".local", "share", "magpie", "skills")
+	entry := filepath.Join(codex, RouterSkill)
+	at := "/home/me/.codex/skills/magpie-skills/.skills/pdf/SKILL.md"
+	if got := read(t, filepath.Join(entry, "SKILL.md")); !strings.Contains(got, at) {
+		t.Fatalf("the Codex router needs a Linux path, got:\n%s", got)
+	}
+	q := filepath.Join(entry, ".skills", "pdf")
+	if to, err := os.Readlink(q); err != nil || to != filepath.Join(store, "pdf") {
+		t.Fatalf("the router links to %q, %v", to, err)
+	}
+	if got := read(t, filepath.Join(codex, "pdf", "agents", "openai.yaml")); got != stubYAML {
+		t.Fatalf("the Codex stub enters the model's skill list: %s", got)
+	}
+	command := read(t, filepath.Join(h, ".claude", "commands", "pdf.md"))
+	if !strings.Contains(command, "/home/me/.claude/skills/magpie-skills/.skills/pdf/SKILL.md") {
+		t.Fatalf("the Claude Code command needs a Linux path, got:\n%s", command)
+	}
+	if got := read(t, filepath.Join(claude, RouterSkill, "SKILL.md")); strings.Contains(got, "## csv") {
+		t.Fatalf("Claude Code got a skill ticked only for Codex:\n%s", got)
+	}
+	if got := read(t, filepath.Join(h, ".claude", "settings.json")); !strings.Contains(got, "Read(//home/me/.local/share/magpie/skills/**)") {
+		t.Fatalf("the Claude Code Read rule needs a Linux path, got:\n%s", got)
+	}
+	v := routerView(t)
+	if a := agentView(t, v, wslCodex); a.SkillRouter != "on" {
+		t.Fatalf("Codex shows %q", a.SkillRouter)
+	}
+	if a := agentView(t, v, wslPi); a.SkillRouter != routerCopies || !ours(filepath.Join(h, ".pi", "agent", "skills", "pdf"), "pdf") {
+		t.Fatalf("Pi set to copies: %+v", a)
+	}
+	if slices.ContainsFunc(v.FoundSkills, func(f FoundSkill) bool { return f.Name == RouterSkill }) {
+		t.Fatal("the WSL router is offered as the user's own skill")
+	}
+	if r := ok(t)(Sync()); slices.Contains(r.Changed, wslCodex) || slices.Contains(r.Changed, wslClaude) {
+		t.Fatalf("a second sync changed %v", r.Changed)
+	}
+
+	skillPath := filepath.Join(q, "SKILL.md")
+	write(t, skillPath, "---\nname: pdf\ndescription: Edited through WSL router\n---\n")
+	editTime := time.Now().Add(time.Second)
+	if err := os.Chtimes(skillPath, editTime, editTime); err != nil {
+		t.Fatal(err)
+	}
+	ok(t)(Sync())
+	if got := read(t, filepath.Join(src, "pdf", "SKILL.md")); !strings.Contains(got, "Edited through WSL router") {
+		t.Fatalf("the edit did not make it into the library:\n%s", got)
+	}
+	ok(t)(SkillAgents("csv", nil))
+	for _, p := range []string{filepath.Join(codex, "csv"), filepath.Join(entry, ".skills", "csv"), filepath.Join(store, "csv")} {
+		if _, err := os.Lstat(p); !os.IsNotExist(err) {
+			t.Errorf("the unticked CSV skill stays at %s: %v", p, err)
+		}
+	}
+
+	ok(t)(SetSkillRouter(false))
+	for _, dir := range []string{codex, claude} {
+		if p := filepath.Join(dir, "pdf"); !ours(p, "pdf") || !linked(p) {
+			t.Errorf("the direct link wasn't restored in %s", dir)
+		}
+		if _, err := os.Lstat(filepath.Join(dir, RouterSkill)); !os.IsNotExist(err) {
+			t.Errorf("the router stays in %s: %v", dir, err)
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(h, ".claude", "commands", "pdf.md")); !os.IsNotExist(err) {
+		t.Errorf("the Claude Code command stays: %v", err)
+	}
+}
+
+func TestWSLSkillRouterWriteFailureKeepsDirectLinks(t *testing.T) {
+	h := wslSandbox(t)
+	src := filepath.Join(home(), "src", "skills")
+	skill(t, filepath.Join(src, "pdf"), "pdf", "Read PDFs")
+	ok(t)(InstallSkills(src, []string{"pdf"}, []string{wslCodex}))
+	dir := filepath.Join(h, ".local", "share", "magpie", "skills", ".skill-router")
+	write(t, dir, "in the way")
+	res, err := SetSkillRouter(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(res.Problems, func(p Problem) bool {
+		return p.Agent == wslCodex && p.What == "skill:"+RouterSkill
+	}) {
+		t.Fatalf("the write failure wasn't reported: %+v", res.Problems)
+	}
+	via := filepath.Join(h, ".codex", "skills")
+	if got := read(t, filepath.Join(via, "pdf", "SKILL.md")); !strings.Contains(got, "Read PDFs") {
+		t.Fatalf("the direct link stopped working: %s", got)
+	}
+	if err := os.Remove(dir); err != nil {
+		t.Fatal(err)
+	}
+	ok(t)(Sync())
+	if got := read(t, filepath.Join(via, RouterSkill, "SKILL.md")); !strings.Contains(got, "## pdf") {
+		t.Fatalf("the retry didn't set up the router: %s", got)
+	}
+
+	direct := filepath.Join(via, "pdf")
+	if err := os.Remove(direct); err != nil {
+		t.Fatal(err)
+	}
+	skill(t, direct, "pdf", "The user's own PDF skill")
+	res, err = SetSkillRouter(false)
+	if err != nil || !slices.ContainsFunc(res.Problems, func(p Problem) bool { return p.Agent == wslCodex && p.Own }) {
+		t.Fatalf("restoring the direct link should report the user's skill: %+v, %v", res, err)
+	}
+	if got := read(t, filepath.Join(via, RouterSkill, ".skills", "pdf", "SKILL.md")); !strings.Contains(got, "Read PDFs") {
+		t.Fatalf("the existing router stopped working: %s", got)
+	}
+	if got := read(t, filepath.Join(direct, "SKILL.md")); !strings.Contains(got, "The user's own PDF skill") {
+		t.Fatalf("the user's skill was replaced: %s", got)
+	}
+}
+
 // On a real WSL (MAGPIE_WSL_TEST_DISTRO, on Windows): the agents of a
 // distro whose home is a folder of the test's own in /tmp there get links
 // the distro makes and follows, which magpie reads back through wsl.exe
@@ -219,6 +345,20 @@ func TestWSLSkillsLinkedLive(t *testing.T) {
 	ok(t)(SetSkillHow(codex, ""))
 	if got := sh(`readlink -- "$1"`, base+"/.codex/skills/pdf"); got != base+"/.local/share/magpie/skills/pdf" {
 		t.Fatalf("Codex's copy made a link again leads to %q", got)
+	}
+
+	ok(t)(SetSkillRouter(true))
+	entry := base + "/.codex/skills/magpie-skills"
+	at := entry + "/.skills/pdf/SKILL.md"
+	if got := sh(`cat -- "$1/SKILL.md"`, entry); !strings.Contains(got, at) {
+		t.Fatalf("the router didn't list a path the distro can read: %s", got)
+	}
+	if got := sh(`cat -- "$1"`, at); !strings.Contains(got, "Edited in WSL") {
+		t.Fatalf("the distro can't read the routed skill: %s", got)
+	}
+	ok(t)(SetSkillRouter(false))
+	if got := sh(`[ ! -L "$1" ] && readlink -- "$2"`, entry, base+"/.codex/skills/pdf"); got != base+"/.local/share/magpie/skills/pdf" {
+		t.Fatalf("disabling the router didn't restore the direct link: %s", got)
 	}
 
 	ok(t)(SkillAgents("pdf", []string{"claude"}))
