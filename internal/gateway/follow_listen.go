@@ -5,8 +5,8 @@ import (
 	"log"
 	"net"
 	"strconv"
+	"time"
 
-	"github.com/yetone/magpie/internal/beat"
 	"github.com/yetone/magpie/internal/filememo"
 )
 
@@ -30,18 +30,23 @@ func listensAt(a net.Addr, to string) bool {
 // process that changes the setting moves it at once when it serves
 // (gui's settings/lan); this one follows on the change, or on the next
 // look when changes can't be watched.
-func (s *Server) followSavedAddr(ctx context.Context) {
-	written := filememo.Written()
+func (s *Server) followSavedAddr(ctx context.Context, next func() <-chan time.Time) {
+	var written <-chan struct{}
+	var poll <-chan time.Time
 	failed := ""
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-beat.Next(filememo.OthersEvery()):
-		case <-written:
+	for ctx.Err() == nil {
+		// Check once without waiting: an edit since bind may have no event.
+		if written != nil {
+			select {
+			case <-ctx.Done():
+				return
+			case <-poll:
+			case <-written:
+			}
 		}
-		// subscribed before reading, so a write during the look wakes it again
-		written = filememo.Written()
+		// Subscribe and schedule the fallback before reading, even while
+		// the file watch is coming up.
+		written, poll = filememo.Written(), next()
 		// handing over (handover.go): the socket is the next magpie's
 		if s.notAccepting.Load() {
 			continue

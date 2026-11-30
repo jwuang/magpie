@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"context"
 	"encoding/json"
 	"net"
 	"os"
@@ -82,6 +83,41 @@ func TestGatewayFollowsSharingChangedElsewhere(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitAt("port changed", "127.0.0.1:"+port2)
+}
+
+// A settings change after bind can precede the follower's subscription.
+func TestGatewayFollowsSharingChangedBeforeWatching(t *testing.T) {
+	fresh(t)
+	t.Setenv("MAGPIE_ADDR", "")
+	s := New()
+	ln, err := s.listen("0.0.0.0:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.ln = ln
+	defer func() { s.ln.Close() }()
+
+	st := settings.Load()
+	st.Port, st.LAN = ln.Addr().(*net.TCPAddr).Port, false
+	if err := settings.Save(st); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		// The write already happened. Don't let a periodic poll hide a missed initial read.
+		s.followSavedAddr(ctx, func() <-chan time.Time { return nil })
+	}()
+	defer func() { cancel(); <-done }()
+
+	want := net.JoinHostPort("127.0.0.1", strconv.Itoa(st.Port))
+	waitFor(t, "gateway following the saved loopback address before any wakeup", func() bool {
+		s.lnMu.Lock()
+		defer s.lnMu.Unlock()
+		return listensAt(s.ln.Addr(), want)
+	})
 }
 
 // 0.0.0.0 and [::] are one listener, and port 0 is any port: a gateway
